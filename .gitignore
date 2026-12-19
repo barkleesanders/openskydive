@@ -1,0 +1,11 @@
+.build/
+build/
+dist/
+*.xcodeproj/
+.swiftpm/
+DerivedData/
+run-*/
+runs/
+*.mp4
+*.jpg
+.DS_Store

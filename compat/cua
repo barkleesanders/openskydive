@@ -1,0 +1,104 @@
+#!/bin/bash
+# cua-compat — a minimal stand-in for the `cua` CLI that cuastream's adapter shells out to.
+#
+# cuastream was built and measured against a full `cua` CLI (real CGEvents via cliclick,
+# background delivery, AX tree export). That CLI is not part of this repository. This shim
+# implements just the subcommands the adapter calls, on top of cliclick and osascript, so the
+# adapter is usable without it. It is NOT covered by the measured results in README.md.
+#
+# Differences from the full CLI:
+#   - every click is posted globally at the HID level (cliclick); `--global` is accepted and is
+#     the only delivery mode (no background delivery to the window under the point)
+#   - `scroll` and `tree` are not implemented (exit 4, message on stderr)
+#   - no typing guard (the full CLI exits 7 when newer human input is detected)
+#
+# Point cuastream at a different CLI with CUASTREAM_CUA=/path/to/cua.
+set -euo pipefail
+
+CLICLICK="${CLICLICK:-}"
+if [[ -z "$CLICLICK" ]]; then
+  for p in /opt/homebrew/bin/cliclick /usr/local/bin/cliclick; do
+    [[ -x "$p" ]] && { CLICLICK="$p"; break; }
+  done
+fi
+
+usage() {
+  cat <<'EOF'
+cua-compat — minimal cua-compatible CLI for cuastream (cliclick + osascript)
+
+  move X Y | click X Y | rclick X Y | dblclick X Y | drag X1 Y1 X2 Y2
+  key NAME | type -- TEXT | hotkey MOD+...+KEY | combo MOD+...+KEY
+  front [--json] | cursor [--json]
+  scroll, tree: not implemented (exit 4)
+
+Flags --json and --global are accepted everywhere.
+EOF
+}
+
+# Strip the flags the adapter appends; keep everything after `--` verbatim.
+args=()
+passthru=0
+for a in "$@"; do
+  if [[ $passthru -eq 1 ]]; then args+=("$a"); continue; fi
+  case "$a" in
+    --json|--global) ;;
+    --) passthru=1; args+=("$a") ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+
+cmd="${1:-help}"
+[[ $# -gt 0 ]] && shift
+
+need_cliclick() {
+  [[ -n "$CLICLICK" ]] || { echo "cua-compat: cliclick not found (brew install cliclick)" >&2; exit 3; }
+}
+int() { [[ "$1" =~ ^-?[0-9]+$ ]] || { echo "cua-compat: not an integer: $1" >&2; exit 2; }; }
+cc() { need_cliclick; "$CLICLICK" "$@"; }
+
+case "$cmd" in
+  help|-h|--help) usage ;;
+  move)     int "$1"; int "$2"; cc "m:$1,$2" ;;
+  click)    int "$1"; int "$2"; cc "c:$1,$2" ;;
+  rclick)   int "$1"; int "$2"; cc "rc:$1,$2" ;;
+  dblclick) int "$1"; int "$2"; cc "dc:$1,$2" ;;
+  drag)
+    for v in "$1" "$2" "$3" "$4"; do int "$v"; done
+    cc "dd:$1,$2" "w:50" "m:$3,$4" "w:50" "du:$3,$4" ;;
+  key)      [[ -n "${1:-}" ]] || { echo "cua-compat: key NAME" >&2; exit 2; }; cc "kp:$1" ;;
+  type)
+    [[ "${1:-}" == "--" ]] && shift
+    cc "t:${1:-}" ;;
+  hotkey|combo)
+    chord="${1:-}"
+    [[ -n "$chord" ]] || { echo "cua-compat: hotkey MOD+...+KEY" >&2; exit 2; }
+    IFS='+' read -r -a parts <<< "$chord"
+    key="${parts[${#parts[@]}-1]}"
+    mods=""
+    for ((i = 0; i < ${#parts[@]} - 1; i++)); do
+      m="${parts[$i]}"
+      case "$m" in command) m=cmd ;; option|opt) m=alt ;; control) m=ctrl ;; esac
+      mods="${mods:+$mods,}$m"
+    done
+    if [[ ${#key} -eq 1 ]]; then press="t:$key"; else press="kp:$key"; fi
+    if [[ -n "$mods" ]]; then cc "kd:$mods" "$press" "ku:$mods"; else cc "$press"; fi ;;
+  front)
+    # lsappinfo needs no Automation/Accessibility grant; the window title is not reported.
+    app=$(lsappinfo info -only name "$(lsappinfo front)" 2>/dev/null | sed -n '1s/^"\([^"]*\)".*/\1/p')
+    [[ -n "$app" ]] || { echo "cua-compat: no frontmost app" >&2; exit 5; }
+    app=${app//\\/\\\\}; app=${app//\"/\\\"}
+    printf '{"app": "%s"}\n' "$app" ;;
+  cursor)
+    pos=$(cc "p:.")
+    pos="${pos##* }"
+    x="${pos%%,*}"; y="${pos##*,}"
+    printf '{"x": %s, "y": %s}\n' "$x" "$y" ;;
+  scroll|tree)
+    echo "cua-compat: '$cmd' is not implemented; install a full cua CLI and set CUASTREAM_CUA" >&2
+    exit 4 ;;
+  *)
+    echo "cua-compat: unknown command '$cmd'" >&2
+    usage >&2
+    exit 2 ;;
+esac
